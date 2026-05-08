@@ -155,6 +155,32 @@ export const Form = () => {
     expect(hits[0].message).toContain("HIR-validated");
   });
 
+  it("flags the article §1 example even when the derivation is bound to a local first", async () => {
+    // Regression for the validateEffect bug where every LoadLocal got
+    // added to capturedIds — including reads of inner-scope locals
+    // like `const x = …`, which then bailed the validator.
+    const projectDir = setupReactProject(tempRoot, "hir-derived-with-local", {
+      files: {
+        "src/Form.tsx": `import { useEffect, useState } from "react";
+
+export const Form = () => {
+  const [firstName] = useState("Taylor");
+  const [lastName] = useState("Swift");
+  const [fullName, setFullName] = useState("");
+  useEffect(() => {
+    const combined = firstName + " " + lastName;
+    setFullName(combined);
+  }, [firstName, lastName]);
+  return <p>{fullName}</p>;
+};
+`,
+      },
+    });
+
+    const hits = await collectRuleHits(projectDir, "hir-no-derived-computations-in-effects");
+    expect(hits.length).toBeGreaterThanOrEqual(1);
+  });
+
   it("does NOT flag a useEffect that reads a value NOT in deps (genuine sync)", async () => {
     const projectDir = setupReactProject(tempRoot, "hir-derived-not-pure", {
       files: {
