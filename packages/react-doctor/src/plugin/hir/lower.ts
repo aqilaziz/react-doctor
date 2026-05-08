@@ -592,7 +592,27 @@ const lowerStatement = (env: LoweringEnvironment, node: EsTreeNode | null | unde
 
   if (node.type === "TryStatement") {
     lowerStatement(env, node.block);
-    if (node.handler?.body) lowerStatement(env, node.handler.body);
+    if (node.handler) {
+      // HACK: bind the catch param (`} catch (error) {`) so references
+      // to it inside the handler body resolve as a LoadLocal instead
+      // of falling through to LoadGlobal "error". The param's scope
+      // technically ends with the handler block; we keep it visible
+      // in the surrounding env (no real block scoping in v1) — that's
+      // a minor over-scope which doesn't affect the validators we
+      // currently run.
+      if (node.handler.param?.type === "Identifier") {
+        const paramName = node.handler.param.name;
+        const paramIdentifier = createIdentifier(env, paramName, "local");
+        const paramPlace = createPlace(
+          paramIdentifier,
+          getLocation(node.handler.param),
+          "Read",
+          node.handler.param,
+        );
+        setBinding(env, paramName, paramPlace);
+      }
+      if (node.handler.body) lowerStatement(env, node.handler.body);
+    }
     if (node.finalizer) lowerStatement(env, node.finalizer);
     return;
   }

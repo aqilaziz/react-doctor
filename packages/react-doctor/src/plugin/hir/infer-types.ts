@@ -37,14 +37,6 @@ const setIdentifierType = (identifier: Identifier, type: ReactType): void => {
 };
 
 export const inferTypes = (fn: HIRFunction): void => {
-  // Tag captured props that look like callbacks even before we visit
-  // the body — destructured props are populated at lowering time, but
-  // the type might still be Unknown (the heuristic in lower.ts only
-  // tags onFoo-shaped names).
-  for (const place of fn.destructuredProps.values()) {
-    if (place.identifier.type === "Unknown") continue; // already tagged
-  }
-
   for (const block of fn.body.blocks.values()) {
     for (const instr of block.instructions) {
       const lvalue = instr.lvalue;
