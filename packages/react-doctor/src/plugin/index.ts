@@ -199,6 +199,7 @@ import {
   rerenderLazyStateInit,
   rerenderStateOnlyInHandlers,
 } from "./rules/state-and-effects.js";
+import { hirNoDerivedComputationsInEffects, hirNoSetStateInEffect } from "./hir/index.js";
 import { noDocumentStartViewTransition, noFlushSync } from "./rules/view-transitions.js";
 import type { RulePlugin } from "./types.js";
 
@@ -228,6 +229,9 @@ const plugin: RulePlugin = {
     "rerender-defer-reads-hook": rerenderDeferReadsHook,
     "advanced-event-handler-refs": advancedEventHandlerRefs,
     "effect-needs-cleanup": effectNeedsCleanup,
+
+    "hir-no-set-state-in-effect": hirNoSetStateInEffect,
+    "hir-no-derived-computations-in-effects": hirNoDerivedComputationsInEffects,
 
     "no-generic-handler-names": noGenericHandlerNames,
     "no-giant-component": noGiantComponent,

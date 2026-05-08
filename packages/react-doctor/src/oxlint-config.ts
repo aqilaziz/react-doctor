@@ -313,6 +313,9 @@ export const GLOBAL_REACT_DOCTOR_RULES: Record<string, RuleSeverity> = {
   "react-doctor/advanced-event-handler-refs": "warn",
   "react-doctor/effect-needs-cleanup": "error",
 
+  "react-doctor/hir-no-set-state-in-effect": "warn",
+  "react-doctor/hir-no-derived-computations-in-effects": "warn",
+
   "react-doctor/no-giant-component": "warn",
   "react-doctor/no-render-in-render": "warn",
   "react-doctor/no-many-boolean-props": "warn",

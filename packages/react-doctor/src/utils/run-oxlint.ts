@@ -68,6 +68,8 @@ const RULE_CATEGORY_MAP: Record<string, string> = {
   "react-doctor/rerender-defer-reads-hook": "Performance",
   "react-doctor/advanced-event-handler-refs": "Performance",
   "react-doctor/effect-needs-cleanup": "State & Effects",
+  "react-doctor/hir-no-set-state-in-effect": "State & Effects",
+  "react-doctor/hir-no-derived-computations-in-effects": "State & Effects",
 
   "react-doctor/no-generic-handler-names": "Architecture",
   "react-doctor/no-giant-component": "Architecture",
@@ -329,6 +331,10 @@ const RULE_HELP_MAP: Record<string, string> = {
     "Store the handler in a ref and have the listener read `handlerRef.current()` — the subscription stays put while the latest handler is always called",
   "effect-needs-cleanup":
     "Return a cleanup function that releases the subscription / timer: `return () => target.removeEventListener(name, handler)` for listeners, `return () => clearInterval(id)` / `clearTimeout(id)` for timers, or `return unsubscribe` if the subscribe call already returned one",
+  "hir-no-set-state-in-effect":
+    "Move the setState into the event that caused the change, or compute the value during render. setState inside an effect body triggers cascading renders. (Detected via HIR data flow analysis — the setState is propagated through assignments and useEffectEvent wrappers.)",
+  "hir-no-derived-computations-in-effects":
+    "The effect captures only its declared dependencies (and setStates) — that means it's deriving state. Compute the value during render; if the derivation is expensive, wrap it in `useMemo`. (Detected via HIR data flow analysis.)",
   "async-defer-await":
     "Move the `await` after the synchronous early-return guard so the skip path stays fast",
   "async-await-in-loop":
