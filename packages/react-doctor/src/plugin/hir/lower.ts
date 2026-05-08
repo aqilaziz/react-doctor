@@ -194,6 +194,24 @@ const collectFunctionParams = (
   return places;
 };
 
+// HACK: `f(...args)` in ESTree wraps the spread in `SpreadElement`,
+// which `lowerExpression` doesn't recognize and would otherwise drop
+// silently. Lower the spread's `argument` directly so the spread
+// source still appears as a Place in the call's args list — the
+// "spread"-ness is lost (we have no SpreadPlace shape in v1) but
+// the operand identity is preserved, which is what validators that
+// trace setState propagation through arguments care about.
+const lowerCallArguments = (
+  env: LoweringEnvironment,
+  argumentNodes: Array<EsTreeNode> | undefined,
+): Array<Place> =>
+  (argumentNodes ?? []).map((argumentNode: EsTreeNode) => {
+    if (argumentNode.type === "SpreadElement") {
+      return lowerExpression(env, argumentNode.argument);
+    }
+    return lowerExpression(env, argumentNode);
+  });
+
 const lowerExpression = (env: LoweringEnvironment, node: EsTreeNode | null | undefined): Place => {
   if (!node) {
     return emitTemporary(env, { kind: "Unsupported", reason: "missing-node" }, ZERO_LOCATION, null);
@@ -279,9 +297,7 @@ const lowerExpression = (env: LoweringEnvironment, node: EsTreeNode | null | und
         "Read",
         node.callee.property,
       );
-      const args = (node.arguments ?? []).map((argumentNode: EsTreeNode) =>
-        lowerExpression(env, argumentNode),
-      );
+      const args = lowerCallArguments(env, node.arguments);
       return emitTemporary(
         env,
         {
@@ -296,9 +312,7 @@ const lowerExpression = (env: LoweringEnvironment, node: EsTreeNode | null | und
       );
     }
     const calleePlace = lowerExpression(env, node.callee);
-    const args = (node.arguments ?? []).map((argumentNode: EsTreeNode) =>
-      lowerExpression(env, argumentNode),
-    );
+    const args = lowerCallArguments(env, node.arguments);
     return emitTemporary(env, { kind: "CallExpression", callee: calleePlace, args }, loc, node);
   }
 
@@ -528,6 +542,68 @@ const lowerStatement = (env: LoweringEnvironment, node: EsTreeNode | null | unde
     lowerExpression(env, node.test);
     lowerStatement(env, node.consequent);
     if (node.alternate) lowerStatement(env, node.alternate);
+    return;
+  }
+
+  // HACK: control-flow statements collapse into the surrounding block
+  // for v1 (no real CFG terminals yet). We still recurse into their
+  // bodies so a `useEffect` inside `try { ... }` or `for (...) { ... }`
+  // gets lowered — silently dropping these statements would have
+  // missed real validator findings.
+  if (node.type === "ForStatement" || node.type === "WhileStatement") {
+    if (node.test) lowerExpression(env, node.test);
+    if (node.update) lowerExpression(env, node.update);
+    if (node.init) {
+      if (node.init.type === "VariableDeclaration") {
+        lowerVariableDeclaration(env, node.init);
+      } else {
+        lowerExpression(env, node.init);
+      }
+    }
+    lowerStatement(env, node.body);
+    return;
+  }
+
+  if (node.type === "DoWhileStatement") {
+    lowerStatement(env, node.body);
+    if (node.test) lowerExpression(env, node.test);
+    return;
+  }
+
+  if (node.type === "ForOfStatement" || node.type === "ForInStatement") {
+    if (node.left?.type === "VariableDeclaration") {
+      lowerVariableDeclaration(env, node.left);
+    }
+    if (node.right) lowerExpression(env, node.right);
+    lowerStatement(env, node.body);
+    return;
+  }
+
+  if (node.type === "SwitchStatement") {
+    if (node.discriminant) lowerExpression(env, node.discriminant);
+    for (const switchCase of node.cases ?? []) {
+      if (switchCase.test) lowerExpression(env, switchCase.test);
+      for (const consequentStatement of switchCase.consequent ?? []) {
+        lowerStatement(env, consequentStatement);
+      }
+    }
+    return;
+  }
+
+  if (node.type === "TryStatement") {
+    lowerStatement(env, node.block);
+    if (node.handler?.body) lowerStatement(env, node.handler.body);
+    if (node.finalizer) lowerStatement(env, node.finalizer);
+    return;
+  }
+
+  if (node.type === "ThrowStatement") {
+    if (node.argument) lowerExpression(env, node.argument);
+    return;
+  }
+
+  if (node.type === "LabeledStatement") {
+    lowerStatement(env, node.body);
     return;
   }
 

@@ -48,14 +48,20 @@ function Counter() {
     expect(hits.length).toBeGreaterThanOrEqual(1);
   });
 
-  it("lowers the article §1 fullName example and emits a derived-state finding", () => {
+  it("lowers the article §1 fullName example with an intermediate local and emits a derived-state finding", () => {
+    // Round-5 scoping: the validator defers to the AST-walker
+    // `noDerivedStateEffect` on the single-setter-call shape and only
+    // fires on multi-statement-with-locals. The intermediate
+    // `const combined = …` introduces a StoreLocal in the inner
+    // function, which is the signal the validator keys off.
     const fn = lowerFromSource(`
 function Form() {
   const [firstName] = useState("Taylor");
   const [lastName] = useState("Swift");
   const [fullName, setFullName] = useState("");
   useEffect(() => {
-    setFullName(firstName + " " + lastName);
+    const combined = firstName + " " + lastName;
+    setFullName(combined);
   }, [firstName, lastName]);
   return null;
 }

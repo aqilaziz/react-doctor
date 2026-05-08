@@ -121,6 +121,25 @@ const validateEffect = (
     }
   }
 
+  // HACK: defer to the AST-walker `noDerivedStateEffect` for the
+  // canonical single-setter-call shape — that rule already flags it
+  // with the §1/§2 message split. The HIR rule's unique value is the
+  // multi-statement-with-locals shape (`const combined = a + b;
+  // setFullName(combined);`), which the AST walker can't see through.
+  // Detect via a StoreLocal in the inner function: only present when
+  // there's an intermediate local binding inside the effect body.
+  let hasIntermediateLocalBinding = false;
+  for (const block of effectEntry.func.body.blocks.values()) {
+    for (const instr of block.instructions) {
+      if (instr.value.kind === "StoreLocal") {
+        hasIntermediateLocalBinding = true;
+        break;
+      }
+    }
+    if (hasIntermediateLocalBinding) break;
+  }
+  if (!hasIntermediateLocalBinding) return null;
+
   return {
     effectCallPlace,
     reason: "all-deps-captured",

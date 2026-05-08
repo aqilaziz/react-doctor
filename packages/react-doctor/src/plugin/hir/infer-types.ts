@@ -75,7 +75,7 @@ export const inferTypes = (fn: HIRFunction): void => {
           const calleeType = instr.value.callee.identifier.type;
           if (lvalue) {
             if (calleeType === "UseStateHook") {
-              setIdentifierType(lvalue.identifier, "Object");
+              setIdentifierType(lvalue.identifier, "StateTuple");
             } else if (calleeType === "UseRefHook") {
               setIdentifierType(lvalue.identifier, "RefValue");
             } else if (calleeType === "UseEffectEventHook") {
@@ -94,11 +94,13 @@ export const inferTypes = (fn: HIRFunction): void => {
           const objectType = instr.value.object.identifier.type;
           // `const [value, setValue] = useState(...)` lowers to two
           // PropertyLoad instructions on the useState return. Index 0
-          // is the state value, index 1 is the setter.
-          if (objectType === "Object" && instr.value.computed) {
-            // Heuristic: the object came from a useState/useReducer
-            // call (we tagged it `Object` above), and the index is "0"
-            // or "1".
+          // is the state value, index 1 is the setter. Gated on
+          // `StateTuple` (not generic `Object`) so a `useMemo`
+          // returning an array doesn't have its destructure
+          // misclassified as state — the lvalue of that PropertyLoad
+          // would otherwise get StateSetter and trigger
+          // `validateNoSetStateInEffects` on a non-setter call.
+          if (objectType === "StateTuple" && instr.value.computed) {
             if (instr.value.property === "0" && lvalue) {
               setIdentifierType(lvalue.identifier, "StateValue");
             } else if (instr.value.property === "1" && lvalue) {

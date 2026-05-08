@@ -313,6 +313,16 @@ export const GLOBAL_REACT_DOCTOR_RULES: Record<string, RuleSeverity> = {
   "react-doctor/advanced-event-handler-refs": "warn",
   "react-doctor/effect-needs-cleanup": "error",
 
+  // HACK: HIR-backed rules — v1 of the IR-based analysis pass. Known
+  // overlap with the AST-walker `no-derived-state-effect`: both fire
+  // on the canonical "useEffect with single setter call deriving
+  // from deps" shape, producing two diagnostics on the same line.
+  // The HIR rule additionally catches multi-statement-with-locals
+  // shapes the AST walker misses. Future work: scope the HIR rule
+  // so it only reports on shapes the AST walker wouldn't, then
+  // retire the walker. Until then, users who don't want the
+  // duplicate can disable the AST walker rule (or this one) via
+  // `react-doctor.config.json`.
   "react-doctor/hir-no-set-state-in-effect": "warn",
   "react-doctor/hir-no-derived-computations-in-effects": "warn",
 

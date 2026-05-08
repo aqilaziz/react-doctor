@@ -34,6 +34,12 @@ export type ReactType =
   | "UseMemoHook"
   | "UseContextHook"
   | "UseEffectEventHook"
+  // HACK: `[value, setter]` tuple returned by useState/useReducer.
+  // Distinct from `"Object"` so the indexed-PropertyLoad type tagging
+  // (which produces StateValue / StateSetter) doesn't fire on
+  // unrelated tuple-returning hooks like useMemo or arbitrary
+  // user-defined hooks that happen to return arrays.
+  | "StateTuple"
   | "StateValue"
   | "StateSetter"
   | "RefValue"
