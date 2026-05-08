@@ -1,3 +1,5 @@
+import type { EsTreeNode } from "../types.js";
+
 // HACK: Mirrors the structure of React Compiler's HIR but heavily
 // simplified for react-doctor's needs:
 //   - operates on ESTree nodes (oxlint plugin AST), not Babel
@@ -63,7 +65,7 @@ export interface Place {
   // component. Mirrors the way the React Compiler threads loc info
   // through Place but uses an actual node reference instead of a
   // separate location → node lookup table.
-  originNode: unknown | null;
+  originNode: EsTreeNode | null;
 }
 
 export type InstructionValue =
@@ -129,6 +131,9 @@ export const isSetStateType = (identifier: Identifier): boolean =>
 
 export const isStateValueType = (identifier: Identifier): boolean =>
   identifier.type === "StateValue";
+
+export const isUseStateHookType = (identifier: Identifier): boolean =>
+  identifier.type === "UseStateHook";
 
 export const isUseEffectHookType = (identifier: Identifier): boolean =>
   identifier.type === "UseEffectHook" || identifier.type === "UseLayoutEffectHook";

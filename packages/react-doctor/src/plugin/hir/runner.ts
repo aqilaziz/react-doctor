@@ -18,21 +18,19 @@ import type { HIRFunction, Place } from "./types.js";
 // node, falling back to the component declaration when the place was
 // synthetic (no underlying source node).
 
-const lowerCache = new WeakMap<object, HIRFunction>();
+const lowerCache = new WeakMap<EsTreeNode, HIRFunction>();
 
 const getOrLowerHir = (componentNode: EsTreeNode): HIRFunction => {
-  // WeakMap requires an object key; ESTree nodes are objects.
-  const cacheKey = componentNode as unknown as object;
-  const cached = lowerCache.get(cacheKey);
+  const cached = lowerCache.get(componentNode);
   if (cached) return cached;
   const fn = lowerFunction(componentNode);
   inferTypes(fn);
-  lowerCache.set(cacheKey, fn);
+  lowerCache.set(componentNode, fn);
   return fn;
 };
 
 const resolveReportNode = (place: Place, fallbackNode: EsTreeNode): EsTreeNode =>
-  place.originNode ? (place.originNode as EsTreeNode) : fallbackNode;
+  place.originNode ?? fallbackNode;
 
 export const hirNoSetStateInEffect: Rule = {
   create: (context: RuleContext) => {
