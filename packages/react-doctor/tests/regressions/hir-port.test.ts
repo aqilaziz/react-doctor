@@ -15,7 +15,7 @@ afterAll(() => {
 const collectRuleHits = async (
   projectDir: string,
   ruleId: string,
-): Promise<Array<{ filePath: string; message: string }>> => {
+): Promise<Array<{ filePath: string; message: string; line: number }>> => {
   const diagnostics = await runOxlint({
     rootDirectory: projectDir,
     hasTypeScript: true,
@@ -28,6 +28,7 @@ const collectRuleHits = async (
     .map((diagnostic) => ({
       filePath: diagnostic.filePath,
       message: diagnostic.message,
+      line: diagnostic.line,
     }));
 };
 
@@ -75,6 +76,32 @@ export const Aliased = () => {
 
     const hits = await collectRuleHits(projectDir, "hir-no-set-state-in-effect");
     expect(hits.length).toBeGreaterThanOrEqual(1);
+  });
+
+  it("reports at the setState call site (not the component declaration line)", async () => {
+    // Wiring assertion: the runner threads `originNode` through Place
+    // so diagnostics anchor on the offending `setX(...)` expression,
+    // not on the surrounding `function Component() {}` declaration.
+    const projectDir = setupReactProject(tempRoot, "hir-no-set-state-call-site-loc", {
+      files: {
+        "src/Counter.tsx": `import { useEffect, useState } from "react";
+
+export const Counter = () => {
+  const [count, setCount] = useState(0);
+  useEffect(() => {
+    setCount(1);
+  }, []);
+  return <span>{count}</span>;
+};
+`,
+      },
+    });
+
+    const hits = await collectRuleHits(projectDir, "hir-no-set-state-in-effect");
+    expect(hits.length).toBeGreaterThanOrEqual(1);
+    // The component declaration is on line 3; \`setCount(1)\` is on line 6.
+    // The diagnostic must point at line 6.
+    expect(hits[0].line).toBe(6);
   });
 
   it("does NOT flag setState inside a sub-handler (subscription callback) — that's legit", async () => {

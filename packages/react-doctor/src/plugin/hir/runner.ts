@@ -4,54 +4,46 @@ import { lowerFunction } from "./lower.js";
 import { inferTypes } from "./infer-types.js";
 import { validateNoSetStateInEffects } from "./validators/validate-no-set-state-in-effect.js";
 import { validateNoDerivedComputationsInEffects } from "./validators/validate-no-derived-computations-in-effects.js";
+import type { HIRFunction, Place } from "./types.js";
 
 // HACK: bridges HIR validators to the existing oxlint Rule contract.
-// Each HIR-backed rule is a thin wrapper that:
-//   1. detects component-shaped functions (uppercase FunctionDeclaration
-//      or `const Foo = () => ...`)
-//   2. runs `lower()` then `inferTypes()` once per component
-//   3. reports findings via `context.report()`
 //
-// We DON'T cache the lowered HIR across rules because each Rule has its
-// own RuleContext lifecycle. Once we have multiple HIR-backed rules
-// firing on the same scan we can introduce a per-source-file cache;
-// the lowering is cheap relative to oxlint's full pass.
+// Each rule's `create()` returns visitors that detect a component-shaped
+// function and forward to a shared `getOrLowerHir(node)`. The lowered
+// HIR is cached in a WeakMap keyed by the original component AST node
+// so multiple HIR rules running on the same source file lower it once.
+//
+// Diagnostics carry a `Place` — its `originNode` points back at the
+// ESTree node the place was lowered from. We use that as the report
+// node, falling back to the component declaration when the place was
+// synthetic (no underlying source node).
 
-const lowerComponent = (functionNode: EsTreeNode) => {
-  const fn = lowerFunction(functionNode);
+const lowerCache = new WeakMap<object, HIRFunction>();
+
+const getOrLowerHir = (componentNode: EsTreeNode): HIRFunction => {
+  // WeakMap requires an object key; ESTree nodes are objects.
+  const cacheKey = componentNode as unknown as object;
+  const cached = lowerCache.get(cacheKey);
+  if (cached) return cached;
+  const fn = lowerFunction(componentNode);
   inferTypes(fn);
+  lowerCache.set(cacheKey, fn);
   return fn;
 };
 
-const findEsTreeNodeForLocation = (
-  contextSourceCode: { getNodeByRangeIndex?: (index: number) => EsTreeNode | null } | undefined,
-  loc: { start: { line: number; column: number } },
-  fallbackNode: EsTreeNode,
-): EsTreeNode => {
-  // HACK: the HIR carries SourceLocation but reporting needs an
-  // EsTreeNode. oxlint plugins don't expose `getSourceCode()` so we
-  // synthesize a minimal node using the original component for
-  // reporting position. Validators that need pinpoint reporting can
-  // override this once oxlint exposes more of the source code API.
-  void contextSourceCode;
-  void loc;
-  return fallbackNode;
-};
+const resolveReportNode = (place: Place, fallbackNode: EsTreeNode): EsTreeNode =>
+  place.originNode ? (place.originNode as EsTreeNode) : fallbackNode;
 
 export const hirNoSetStateInEffect: Rule = {
   create: (context: RuleContext) => {
     const visitComponent = (functionNode: EsTreeNode): void => {
-      const fn = lowerComponent(functionNode);
+      const fn = getOrLowerHir(functionNode);
       const findings = validateNoSetStateInEffects(fn);
       for (const finding of findings) {
-        const reportTarget = findEsTreeNodeForLocation(
-          undefined,
-          finding.setterPlace.loc,
-          functionNode,
-        );
+        const reportNode = resolveReportNode(finding.callSitePlace, functionNode);
         const setterName = finding.setterPlace.identifier.name ?? "<setter>";
         context.report({
-          node: reportTarget,
+          node: reportNode,
           message: `Calling \`${setterName}()\` directly within an effect can trigger cascading renders. Effects should synchronize React with external systems; either move the setState into the event that caused it, or fold the value into a render-time derivation. (HIR-validated)`,
         });
       }
@@ -74,17 +66,13 @@ export const hirNoSetStateInEffect: Rule = {
 export const hirNoDerivedComputationsInEffects: Rule = {
   create: (context: RuleContext) => {
     const visitComponent = (functionNode: EsTreeNode): void => {
-      const fn = lowerComponent(functionNode);
+      const fn = getOrLowerHir(functionNode);
       const findings = validateNoDerivedComputationsInEffects(fn);
       for (const finding of findings) {
         if (finding.reason !== "all-deps-captured") continue;
-        const reportTarget = findEsTreeNodeForLocation(
-          undefined,
-          finding.effectCallPlace.loc,
-          functionNode,
-        );
+        const reportNode = resolveReportNode(finding.effectCallPlace, functionNode);
         context.report({
-          node: reportTarget,
+          node: reportNode,
           message:
             "Effect derives state purely from its dependencies — compute the value during render (or wrap in `useMemo` if expensive). (HIR-validated)",
         });
