@@ -302,10 +302,14 @@ const lowerExpression = (env: LoweringEnvironment, node: EsTreeNode | null | und
     return emitTemporary(env, { kind: "CallExpression", callee: calleePlace, args }, loc, node);
   }
 
-  if (node.type === "ArrowFunctionExpression" || node.type === "FunctionExpression") {
+  if (
+    node.type === "ArrowFunctionExpression" ||
+    node.type === "FunctionExpression" ||
+    node.type === "FunctionDeclaration"
+  ) {
     const lowered = lowerFunctionInEnv(node, env);
-    const capturedPlaces: Array<Place> = collectCapturedPlaces(env, lowered);
-    return emitTemporary(
+    const capturedPlaces: Array<Place> = collectCapturedPlaces(lowered);
+    const place = emitTemporary(
       env,
       {
         kind: "FunctionExpression",
@@ -315,6 +319,14 @@ const lowerExpression = (env: LoweringEnvironment, node: EsTreeNode | null | und
       loc,
       node,
     );
+    // HACK: a nested FunctionDeclaration introduces a binding in its
+    // enclosing scope (`function helper() {}` ≈ `var helper = ...`).
+    // Tie the name to the FunctionExpression's lvalue so subsequent
+    // `helper()` calls resolve to it, not LoadGlobal.
+    if (node.type === "FunctionDeclaration" && node.id?.type === "Identifier") {
+      setBinding(env, node.id.name, place);
+    }
+    return place;
   }
 
   if (node.type === "ArrayExpression") {
@@ -413,18 +425,14 @@ const lowerExpression = (env: LoweringEnvironment, node: EsTreeNode | null | und
 // any enclosing scope. Because env IDs are shared (root env's
 // allocator is reused by every child), we just look at every
 // LoadLocal whose source identifier was bound OUTSIDE the inner
-// function's own params/locals — that's a capture.
-const collectCapturedPlaces = (
-  outerEnv: LoweringEnvironment,
-  innerFn: HIRFunction,
-): Array<Place> => {
+// function's own params / destructured props / lvalues — that's a
+// capture. The outer env isn't needed here because the captured
+// Place is the SAME Place object (identifier id and originNode)
+// that exists in the outer scope.
+const collectCapturedPlaces = (innerFn: HIRFunction): Array<Place> => {
   const captured: Array<Place> = [];
-  const seenIds = new Set<number>();
-  // The inner function's own locals are anything bound during its
-  // lowering — we approximate by looking at the params + the lvalues
-  // of its instructions. Anything else in a LoadLocal must have come
-  // from outside.
-  const innerOwnIds = new Set<number>();
+  const seenIds = new Set<IdentifierId>();
+  const innerOwnIds = new Set<IdentifierId>();
   for (const param of innerFn.params) innerOwnIds.add(param.identifier.id);
   for (const place of innerFn.destructuredProps.values()) {
     innerOwnIds.add(place.identifier.id);
@@ -444,9 +452,6 @@ const collectCapturedPlaces = (
       captured.push(place);
     }
   }
-  // Mark `outerEnv` as referenced so future maintenance can use it
-  // without lint screaming.
-  void outerEnv;
   return captured;
 };
 

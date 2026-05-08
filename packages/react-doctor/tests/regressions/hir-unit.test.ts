@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vite-plus/test";
 import { parse } from "@typescript-eslint/parser";
+import type { EsTreeNode } from "../../src/plugin/types.js";
 import { lowerFunction } from "../../src/plugin/hir/lower.js";
 import { inferTypes } from "../../src/plugin/hir/infer-types.js";
 import { printHIR } from "../../src/plugin/hir/print.js";
@@ -7,8 +8,12 @@ import { validateNoSetStateInEffects } from "../../src/plugin/hir/validators/val
 import { validateNoDerivedComputationsInEffects } from "../../src/plugin/hir/validators/validate-no-derived-computations-in-effects.js";
 
 const lowerFromSource = (source: string) => {
-  const ast = parse(source, { loc: true, range: true, jsx: true }) as any;
-  const componentNode = ast.body[0];
+  const ast = parse(source, { loc: true, range: true, jsx: true });
+  // HACK: @typescript-eslint/parser returns a Program node whose
+  // `.body[0]` is a FunctionDeclaration shape compatible with our
+  // EsTreeNode contract (every property we read is present and the
+  // dynamic index signature on EsTreeNode permits the rest).
+  const componentNode = ast.body[0] as unknown as EsTreeNode;
   const fn = lowerFunction(componentNode);
   inferTypes(fn);
   return fn;
