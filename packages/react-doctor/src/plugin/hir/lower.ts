@@ -16,30 +16,10 @@ import type {
   Terminal,
 } from "./types.js";
 
-// HACK: lower ESTree → HIR. Mirrors the structure of React Compiler's
-// `BuildHIR.ts::lower` but with several deliberate simplifications:
-//
-//   - single block per function (no control flow modeled in v1)
-//   - no SSA: a mutable name→Place table tracks current bindings
-//   - no aliasing / mutation effect inference (every Place gets
-//     `effect: 'Read'` for v1; validators don't depend on this yet)
-//   - JSX folded into a single `JSXExpression` placeholder per JSX
-//     node — we don't need to model individual elements/attrs to
-//     detect setState calls in a return position
-//
-// What carries over from the compiler:
-//   - lvalue / value-place / operand-place shape so validators can
-//     `switch (instr.value.kind)` exactly like the upstream code
-//   - identifier IDs are stable per-binding, so propagation analyses
-//     (e.g. setState flowing through a const) work the same way
-//   - source locations threaded through every Place
-
 interface LoweringEnvironment {
-  // HACK: id allocators are SHARED across all nested envs of the same
-  // lowering. A child env references the same allocator object so a
-  // captured outer binding keeps its IdentifierId when seen by the
-  // inner function — this is how the compiler's `loweredFunc.func.context`
-  // ends up referencing identifiers shared with the outer function.
+  // HACK: id allocators are shared across all nested envs of one
+  // lowering so a captured outer binding keeps its IdentifierId when
+  // seen by an inner function.
   ids: { nextIdentifierId: number; nextInstructionId: number; nextSyntheticName: number };
   bindings: Map<string, Place>;
   parent: LoweringEnvironment | null;
@@ -143,11 +123,6 @@ const setBinding = (env: LoweringEnvironment, name: string, place: Place): void 
   env.bindings.set(name, place);
 };
 
-// HACK: mirrors the destructured-prop scaffolding in noPropCallbackInEffect.
-// For `function Foo({ value, onChange }) {}`, we walk the ObjectPattern
-// and create one Identifier per shorthand entry, tagging callbacks
-// (`/^on[A-Z]/`) so prop-callback rules don't have to re-derive that
-// every time.
 const PROP_CALLBACK_NAME_PATTERN = /^on[A-Z]/;
 
 const isPropCallbackName = (name: string): boolean => PROP_CALLBACK_NAME_PATTERN.test(name);
@@ -194,13 +169,8 @@ const collectFunctionParams = (
   return places;
 };
 
-// HACK: `f(...args)` in ESTree wraps the spread in `SpreadElement`,
-// which `lowerExpression` doesn't recognize and would otherwise drop
-// silently. Lower the spread's `argument` directly so the spread
-// source still appears as a Place in the call's args list — the
-// "spread"-ness is lost (we have no SpreadPlace shape in v1) but
-// the operand identity is preserved, which is what validators that
-// trace setState propagation through arguments care about.
+// HACK: SpreadElement (`f(...args)`) isn't a real expression node in
+// ESTree, so unwrap to its `argument` to keep operand identity.
 const lowerCallArguments = (
   env: LoweringEnvironment,
   argumentNodes: Array<EsTreeNode> | undefined,
@@ -333,10 +303,8 @@ const lowerExpression = (env: LoweringEnvironment, node: EsTreeNode | null | und
       loc,
       node,
     );
-    // HACK: a nested FunctionDeclaration introduces a binding in its
-    // enclosing scope (`function helper() {}` ≈ `var helper = ...`).
-    // Tie the name to the FunctionExpression's lvalue so subsequent
-    // `helper()` calls resolve to it, not LoadGlobal.
+    // HACK: nested `function helper() {}` declares `helper` in the
+    // enclosing scope; bind the name so call sites resolve to it.
     if (node.type === "FunctionDeclaration" && node.id?.type === "Identifier") {
       setBinding(env, node.id.name, place);
     }
@@ -435,14 +403,10 @@ const lowerExpression = (env: LoweringEnvironment, node: EsTreeNode | null | und
   return emitTemporary(env, { kind: "Unsupported", reason: node.type }, loc, node);
 };
 
-// HACK: collects which Places the lowered inner function reads from
-// any enclosing scope. Because env IDs are shared (root env's
-// allocator is reused by every child), we just look at every
-// LoadLocal whose source identifier was bound OUTSIDE the inner
-// function's own params / destructured props / lvalues — that's a
-// capture. The outer env isn't needed here because the captured
-// Place is the SAME Place object (identifier id and originNode)
-// that exists in the outer scope.
+// HACK: a "capture" is any LoadLocal whose source Identifier wasn't
+// declared inside the inner function (params, destructured props,
+// instruction lvalues). Shared id allocator means the captured Place
+// is already === the outer Place.
 const collectCapturedPlaces = (innerFn: HIRFunction): Array<Place> => {
   const captured: Array<Place> = [];
   const seenIds = new Set<IdentifierId>();
@@ -546,10 +510,8 @@ const lowerStatement = (env: LoweringEnvironment, node: EsTreeNode | null | unde
   }
 
   // HACK: control-flow statements collapse into the surrounding block
-  // for v1 (no real CFG terminals yet). We still recurse into their
-  // bodies so a `useEffect` inside `try { ... }` or `for (...) { ... }`
-  // gets lowered — silently dropping these statements would have
-  // missed real validator findings.
+  // for v1 (no CFG terminals modeled). We recurse into their bodies
+  // so hooks/effects inside them still get lowered.
   if (node.type === "ForStatement" || node.type === "WhileStatement") {
     if (node.test) lowerExpression(env, node.test);
     if (node.update) lowerExpression(env, node.update);
@@ -593,13 +555,8 @@ const lowerStatement = (env: LoweringEnvironment, node: EsTreeNode | null | unde
   if (node.type === "TryStatement") {
     lowerStatement(env, node.block);
     if (node.handler) {
-      // HACK: bind the catch param (`} catch (error) {`) so references
-      // to it inside the handler body resolve as a LoadLocal instead
-      // of falling through to LoadGlobal "error". The param's scope
-      // technically ends with the handler block; we keep it visible
-      // in the surrounding env (no real block scoping in v1) — that's
-      // a minor over-scope which doesn't affect the validators we
-      // currently run.
+      // HACK: bind catch param so references inside the handler body
+      // resolve as LoadLocal, not LoadGlobal.
       if (node.handler.param?.type === "Identifier") {
         const paramName = node.handler.param.name;
         const paramIdentifier = createIdentifier(env, paramName, "local");
@@ -632,7 +589,6 @@ const lowerStatement = (env: LoweringEnvironment, node: EsTreeNode | null | unde
     node.type === "ArrowFunctionExpression" ||
     node.type === "FunctionExpression"
   ) {
-    // Treat as an expression so it gets a FunctionExpression instruction.
     lowerExpression(env, node);
     return;
   }

@@ -6,18 +6,8 @@ import { validateNoSetStateInEffects } from "./validators/validate-no-set-state-
 import { validateNoDerivedComputationsInEffects } from "./validators/validate-no-derived-computations-in-effects.js";
 import type { HIRFunction, Place } from "./types.js";
 
-// HACK: bridges HIR validators to the existing oxlint Rule contract.
-//
-// Each rule's `create()` returns visitors that detect a component-shaped
-// function and forward to a shared `getOrLowerHir(node)`. The lowered
-// HIR is cached in a WeakMap keyed by the original component AST node
-// so multiple HIR rules running on the same source file lower it once.
-//
-// Diagnostics carry a `Place` — its `originNode` points back at the
-// ESTree node the place was lowered from. We use that as the report
-// node, falling back to the component declaration when the place was
-// synthetic (no underlying source node).
-
+// HACK: per-component HIR cache so multiple HIR rules visiting the
+// same file lower it once.
 const lowerCache = new WeakMap<EsTreeNode, HIRFunction>();
 
 const getOrLowerHir = (componentNode: EsTreeNode): HIRFunction => {
@@ -67,7 +57,6 @@ export const hirNoDerivedComputationsInEffects: Rule = {
       const fn = getOrLowerHir(functionNode);
       const findings = validateNoDerivedComputationsInEffects(fn);
       for (const finding of findings) {
-        if (finding.reason !== "all-deps-captured") continue;
         const reportNode = resolveReportNode(finding.effectCallPlace, functionNode);
         context.report({
           node: reportNode,

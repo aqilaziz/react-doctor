@@ -7,23 +7,13 @@ import {
   isUseEffectHookType,
 } from "../types.js";
 
-// HACK: port of `babel-plugin-react-compiler/src/Validation/ValidateNoSetStateInEffects.ts`
-// (~347 LOC upstream). Skipped for v1: ref-derived setState exception
-// (control-dominator analysis), aliasing-effect tracking. Kept: the
-// transitive setState propagation through `LoadLocal`, `StoreLocal`,
-// `FunctionExpression`, and `useEffectEvent`.
-//
-// We track which IdentifierIds resolve back to a setState. When we
-// see a `useEffect(arg, ...)` call whose `arg` is one of those tracked
-// IdentifierIds, we report.
+// HACK: port of `babel-plugin-react-compiler/src/Validation/ValidateNoSetStateInEffects.ts`.
+// Tracks IdentifierIds that resolve back to a state setter through
+// LoadLocal / StoreLocal / FunctionExpression / useEffectEvent, then
+// reports each useEffect whose callback id is in that set.
 
 export interface SetStateInEffectFinding {
   setterPlace: Place;
-  // HACK: Place of the actual `setX(...)` call site inside the effect
-  // (or, when the effect handler was bound to a const, the const's
-  // call-site reference). The runner uses this to anchor the
-  // diagnostic at the offending expression — not the surrounding
-  // component declaration.
   callSitePlace: Place;
   effectCallPlace: Place;
 }
@@ -37,10 +27,8 @@ export const validateNoSetStateInEffects = (fn: HIRFunction): Array<SetStateInEf
   const findings: Array<SetStateInEffectFinding> = [];
 
   const setStateBindings = new Map<IdentifierId, Place>();
-  // HACK: parallel map that remembers the call-site Place for each
-  // tracked identifier. When the binding came from a FunctionExpression
-  // whose body calls setState, the call site is what should be
-  // reported — not the original setter declaration.
+  // Parallel map: id → call-site Place inside the effect body. Used
+  // so the diagnostic anchors at `setX(...)` not the setter decl.
   const innerCallSites = new Map<IdentifierId, Place>();
 
   for (const block of fn.body.blocks.values()) {
@@ -138,11 +126,9 @@ export const validateNoSetStateInEffects = (fn: HIRFunction): Array<SetStateInEf
   return findings;
 };
 
-// HACK: Inspects an inner HIRFunction (e.g. the callback passed to
-// useEffect) and returns the original setState Place + call-site Place
-// if the function synchronously calls one at the top level. Mirrors
-// `getSetStateCall` from the upstream validator, but without the
-// ref-derived exception.
+// Walk an inner HIRFunction and return the setter + call-site if it
+// synchronously calls a setState at the top level. Mirrors upstream
+// `getSetStateCall` without the ref-derived exception.
 const findTopLevelSetStateCall = (
   fn: HIRFunction,
   outerSetStateBindings: Map<IdentifierId, Place>,
@@ -178,11 +164,6 @@ const findTopLevelSetStateCall = (
           if (isSetStateType(calleeIdentifier) || innerSetStateBindings.has(calleeIdentifier.id)) {
             const setterPlace =
               innerSetStateBindings.get(calleeIdentifier.id) ?? instr.value.callee;
-            // The instr.lvalue is the synthetic temp for the call's
-            // result; its originNode points at the full `setX(...)`
-            // CallExpression node (set by lower.ts via the `node`
-            // arg to emitTemporary). That's the right anchor for
-            // diagnostics.
             const callSitePlace = instr.lvalue ?? instr.value.callee;
             return { setterPlace, callSitePlace };
           }

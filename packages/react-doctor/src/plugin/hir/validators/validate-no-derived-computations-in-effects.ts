@@ -6,31 +6,17 @@ import {
   isUseEffectHookType,
 } from "../types.js";
 
-// HACK: port of `babel-plugin-react-compiler/src/Validation/ValidateNoDerivedComputationsInEffects.ts`
-// (~229 LOC upstream). Maintains three lookup tables that mirror the
-// upstream code:
-//   - candidateDependencies: lvalue → ArrayExpression elements
-//   - effectFunctions:       lvalue → { func, captures }
-//   - locals:                lvalue → underlying source identifier id
-//
-// When we see `useEffect(arg0, arg1)` where arg0 resolves to a tracked
-// effect function and arg1 resolves to a tracked deps array, we run
-// `validateEffect`: the inner function must (a) capture only the deps
-// (or setStates), and (b) capture each dep at least once.
+// HACK: port of `babel-plugin-react-compiler/src/Validation/ValidateNoDerivedComputationsInEffects.ts`.
+// Reports when a useEffect's inner function captures only deps + state
+// setters AND has at least one intermediate local binding (the
+// AST-walker `noDerivedStateEffect` already covers the simple case).
 
 export interface DerivedComputationInEffectFinding {
   effectCallPlace: Place;
-  reason: "captures-non-dep" | "missing-dep" | "all-deps-captured";
 }
 
 interface EffectFunctionEntry {
   func: HIRFunction;
-  // HACK: captured Places are computed once at lower time and stored
-  // on each `FunctionExpression` instruction. We hold onto them here
-  // so `validateEffect` doesn't have to re-derive captures by walking
-  // the inner body — and crucially, doesn't conflate inner-scope
-  // LoadLocals (`const x = a + b; setX(x)` — where `x` is local) with
-  // captures of outer bindings.
   captures: Array<Place>;
 }
 
@@ -98,11 +84,6 @@ const validateEffect = (
   effectDependencyIds: Array<IdentifierId>,
   effectCallPlace: Place,
 ): DerivedComputationInEffectFinding | null => {
-  // HACK: matches the upstream pattern of iterating
-  // `effectFunction.context` (the captured-from-outer set) instead of
-  // every LoadLocal in the body. Without this distinction, an inner
-  // local like `const x = a + b` would be misclassified as a
-  // non-dep capture and bail the validator early.
   const capturedIds = new Set<IdentifierId>();
   for (const capture of effectEntry.captures) {
     capturedIds.add(capture.identifier.id);
@@ -113,35 +94,16 @@ const validateEffect = (
   }
 
   for (const dependencyId of effectDependencyIds) {
-    if (!capturedIds.has(dependencyId)) {
-      return {
-        effectCallPlace,
-        reason: "missing-dep",
-      };
-    }
+    if (!capturedIds.has(dependencyId)) return null;
   }
 
-  // HACK: defer to the AST-walker `noDerivedStateEffect` for the
-  // canonical single-setter-call shape — that rule already flags it
-  // with the §1/§2 message split. The HIR rule's unique value is the
-  // multi-statement-with-locals shape (`const combined = a + b;
-  // setFullName(combined);`), which the AST walker can't see through.
-  // Detect via a StoreLocal in the inner function: only present when
-  // there's an intermediate local binding inside the effect body.
-  let hasIntermediateLocalBinding = false;
+  // HACK: defer to AST-walker `noDerivedStateEffect` on the simple
+  // single-setter-call shape; HIR rule's unique value is the
+  // multi-statement-with-locals shape, which produces a StoreLocal.
   for (const block of effectEntry.func.body.blocks.values()) {
     for (const instr of block.instructions) {
-      if (instr.value.kind === "StoreLocal") {
-        hasIntermediateLocalBinding = true;
-        break;
-      }
+      if (instr.value.kind === "StoreLocal") return { effectCallPlace };
     }
-    if (hasIntermediateLocalBinding) break;
   }
-  if (!hasIntermediateLocalBinding) return null;
-
-  return {
-    effectCallPlace,
-    reason: "all-deps-captured",
-  };
+  return null;
 };

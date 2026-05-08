@@ -114,12 +114,7 @@ export const Sync = () => {
     expect(hits).toHaveLength(0);
   });
 
-  it("does NOT misclassify `[a, b] = useMemo(...)` as a state destructure (round 5 review)", async () => {
-    // Regression: round-4 inferTypes tagged useState/useMemo/useContext
-    // returns ALL as `Object`, then PropertyLoad index 0/1 produced
-    // StateValue/StateSetter — including for useMemo destructures.
-    // Calling `b()` would then look like a setState call. Distinct
-    // `StateTuple` type now gates that branch to useState only.
+  it("does NOT misclassify `[a, b] = useMemo(...)` as a state destructure", async () => {
     const projectDir = setupHirProject("hir-no-set-state-usememo-tuple", {
       "src/Memo.tsx": `import { useEffect, useMemo } from "react";
 
@@ -136,18 +131,12 @@ export const Memo = () => {
     });
 
     const hits = await collectRuleHits(projectDir, "hir-no-set-state-in-effect");
-    // \`runIt\` is from useMemo, not useState — the rule must NOT
-    // flag it as a setState-in-effect.
     expect(hits).toHaveLength(0);
   });
 });
 
 describe("hir-no-derived-computations-in-effects — HIR-validated rule", () => {
-  it("defers to the AST walker on the canonical single-setter-call shape (round 5)", async () => {
-    // Both `noDerivedStateEffect` and this rule used to fire on the
-    // §1 fullName example, producing duplicate diagnostics. The HIR
-    // rule now scopes itself to multi-statement-with-locals shapes
-    // and lets the walker handle the simple case.
+  it("defers to noDerivedStateEffect on the single-setter-call shape", async () => {
     const projectDir = setupHirProject("hir-derived-fullname-defer", {
       "src/Form.tsx": `import { useEffect, useState } from "react";
 

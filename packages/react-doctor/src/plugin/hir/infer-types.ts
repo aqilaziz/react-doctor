@@ -1,21 +1,9 @@
 import type { HIRFunction, Identifier, ReactType } from "./types.js";
 
-// HACK: pared-down version of the compiler's `inferTypes()` pass. The
-// compiler runs full unification across hook return shapes; we need
-// just enough to power our validators — recognize the React hook
-// callees and tag the values they produce.
-//
-// Strategy: walk every instruction once, tagging identifiers by:
-//   1. LoadGlobal of a known React hook name → tag the binding's type
-//   2. CallExpression / MethodCall whose callee identifier is tagged
-//      as a hook → propagate the return type to the lvalue (and to
-//      array-destructure children for `useState` / `useReducer`)
-//   3. PropertyLoad of `.current` on a `RefValue` → tag the lvalue
-//      as `RefCurrent`
-//   4. StoreLocal / LoadLocal → propagate the source identifier's type
-//      so `const fn = setState; fn(x)` is still seen as a setState
-//      call, the way the compiler tracks setState through `LoadLocal`
-//      and `StoreLocal` in `validateNoSetStateInEffects`.
+// HACK: pared-down `inferTypes` pass — recognizes React hook callees
+// (LoadGlobal name match), propagates return types to call results,
+// and threads types through LoadLocal / StoreLocal so aliased setters
+// stay typed as `StateSetter`.
 
 const REACT_HOOK_NAME_TO_TYPE: Record<string, ReactType> = {
   useState: "UseStateHook",
@@ -84,14 +72,6 @@ export const inferTypes = (fn: HIRFunction): void => {
         }
         case "PropertyLoad": {
           const objectType = instr.value.object.identifier.type;
-          // `const [value, setValue] = useState(...)` lowers to two
-          // PropertyLoad instructions on the useState return. Index 0
-          // is the state value, index 1 is the setter. Gated on
-          // `StateTuple` (not generic `Object`) so a `useMemo`
-          // returning an array doesn't have its destructure
-          // misclassified as state — the lvalue of that PropertyLoad
-          // would otherwise get StateSetter and trigger
-          // `validateNoSetStateInEffects` on a non-setter call.
           if (objectType === "StateTuple" && instr.value.computed) {
             if (instr.value.property === "0" && lvalue) {
               setIdentifierType(lvalue.identifier, "StateValue");
@@ -99,7 +79,6 @@ export const inferTypes = (fn: HIRFunction): void => {
               setIdentifierType(lvalue.identifier, "StateSetter");
             }
           }
-          // `<refIdent>.current` access
           if (
             objectType === "RefValue" &&
             !instr.value.computed &&
@@ -126,13 +105,4 @@ export const inferTypes = (fn: HIRFunction): void => {
       }
     }
   }
-
-  // HACK: useState/useReducer destructuring — heuristic above only
-  // works when the lowering went useState → ArrayPattern → indexed
-  // PropertyLoad. To make the StateValue/StateSetter tagging robust
-  // against the call's lvalue staying `Object` (no real array shape),
-  // we run a second sweep that finds `<x> = useState(...)` followed
-  // by a `[a, b] = <x>`-style pattern. This is already covered by the
-  // PropertyLoad branch above as long as `lower.ts` emits the indexed
-  // loads, which it does.
 };
