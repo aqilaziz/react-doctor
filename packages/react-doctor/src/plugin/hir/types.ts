@@ -57,6 +57,13 @@ export interface Place {
   identifier: Identifier;
   effect: EffectKind;
   loc: SourceLocation;
+  // HACK: the original ESTree node a Place was lowered from (or
+  // null for synthetic temporaries). Validators read this to report
+  // at the offending source location instead of the surrounding
+  // component. Mirrors the way the React Compiler threads loc info
+  // through Place but uses an actual node reference instead of a
+  // separate location → node lookup table.
+  originNode: unknown | null;
 }
 
 export type InstructionValue =

@@ -97,7 +97,8 @@ const createPlace = (
   identifier: Identifier,
   loc: SourceLocation,
   effect: EffectKind = "Read",
-): Place => ({ identifier, effect, loc });
+  originNode: EsTreeNode | null = null,
+): Place => ({ identifier, effect, loc, originNode });
 
 const emitInstruction = (
   env: LoweringEnvironment,
@@ -117,9 +118,10 @@ const emitTemporary = (
   env: LoweringEnvironment,
   value: InstructionValue,
   loc: SourceLocation,
+  originNode: EsTreeNode | null = null,
 ): Place => {
   const identifier = createIdentifier(env, allocateSyntheticName(env), "synthetic");
-  const place = createPlace(identifier, loc);
+  const place = createPlace(identifier, loc, "Read", originNode);
   emitInstruction(env, place, value, loc);
   return place;
 };
@@ -162,7 +164,7 @@ const collectDestructuredProps = (
     const propName: string = property.value.name;
     const reactType: ReactType = isPropCallbackName(propName) ? "PropCallback" : "Unknown";
     const identifier = createIdentifier(env, propName, "destructured-prop", reactType);
-    const place = createPlace(identifier, getLocation(property));
+    const place = createPlace(identifier, getLocation(property), "Read", property.value);
     destructuredProps.set(propName, place);
     setBinding(env, propName, place);
   }
@@ -177,16 +179,14 @@ const collectFunctionParams = (
   for (const param of paramNodes ?? []) {
     if (param.type === "Identifier") {
       const identifier = createIdentifier(env, param.name, "param");
-      const place = createPlace(identifier, getLocation(param));
+      const place = createPlace(identifier, getLocation(param), "Read", param);
       places.push(place);
       setBinding(env, param.name, place);
       continue;
     }
     if (param.type === "ObjectPattern") {
-      // Synthetic param that holds the whole props object; individual
-      // destructured names are pre-bound in the env.
       const identifier = createIdentifier(env, "props", "param");
-      const place = createPlace(identifier, getLocation(param));
+      const place = createPlace(identifier, getLocation(param), "Read", param);
       places.push(place);
       collectDestructuredProps(env, param, destructuredProps);
     }
@@ -196,18 +196,18 @@ const collectFunctionParams = (
 
 const lowerExpression = (env: LoweringEnvironment, node: EsTreeNode | null | undefined): Place => {
   if (!node) {
-    return emitTemporary(env, { kind: "Unsupported", reason: "missing-node" }, ZERO_LOCATION);
+    return emitTemporary(env, { kind: "Unsupported", reason: "missing-node" }, ZERO_LOCATION, null);
   }
   const loc = getLocation(node);
 
   if (node.type === "Identifier") {
     const existing = lookupBinding(env, node.name);
     if (existing) {
-      return emitTemporary(env, { kind: "LoadLocal", place: existing }, loc);
+      return emitTemporary(env, { kind: "LoadLocal", place: existing }, loc, node);
     }
     const identifier = createIdentifier(env, node.name, "module");
-    const place = createPlace(identifier, loc);
-    return emitTemporary(env, { kind: "LoadGlobal", name: node.name, place }, loc);
+    const place = createPlace(identifier, loc, "Read", node);
+    return emitTemporary(env, { kind: "LoadGlobal", name: node.name, place }, loc, node);
   }
 
   if (node.type === "Literal") {
@@ -215,6 +215,7 @@ const lowerExpression = (env: LoweringEnvironment, node: EsTreeNode | null | und
       env,
       { kind: "Literal", value: node.value, raw: String(node.raw ?? "") },
       loc,
+      node,
     );
   }
 
@@ -231,6 +232,7 @@ const lowerExpression = (env: LoweringEnvironment, node: EsTreeNode | null | und
         raw: `\`...${expressions.length} interpolations...\``,
       },
       loc,
+      node,
     );
   }
 
@@ -246,6 +248,7 @@ const lowerExpression = (env: LoweringEnvironment, node: EsTreeNode | null | und
           computed: false,
         },
         loc,
+        node,
       );
     }
     if (node.computed) {
@@ -259,9 +262,10 @@ const lowerExpression = (env: LoweringEnvironment, node: EsTreeNode | null | und
           computed: true,
         },
         loc,
+        node,
       );
     }
-    return emitTemporary(env, { kind: "Unsupported", reason: "member-expression" }, loc);
+    return emitTemporary(env, { kind: "Unsupported", reason: "member-expression" }, loc, node);
   }
 
   if (node.type === "CallExpression") {
@@ -272,6 +276,8 @@ const lowerExpression = (env: LoweringEnvironment, node: EsTreeNode | null | und
       const propertyPlace = createPlace(
         createIdentifier(env, propertyName, "synthetic"),
         getLocation(node.callee.property),
+        "Read",
+        node.callee.property,
       );
       const args = (node.arguments ?? []).map((argumentNode: EsTreeNode) =>
         lowerExpression(env, argumentNode),
@@ -286,13 +292,14 @@ const lowerExpression = (env: LoweringEnvironment, node: EsTreeNode | null | und
           args,
         },
         loc,
+        node,
       );
     }
     const calleePlace = lowerExpression(env, node.callee);
     const args = (node.arguments ?? []).map((argumentNode: EsTreeNode) =>
       lowerExpression(env, argumentNode),
     );
-    return emitTemporary(env, { kind: "CallExpression", callee: calleePlace, args }, loc);
+    return emitTemporary(env, { kind: "CallExpression", callee: calleePlace, args }, loc, node);
   }
 
   if (node.type === "ArrowFunctionExpression" || node.type === "FunctionExpression") {
@@ -306,6 +313,7 @@ const lowerExpression = (env: LoweringEnvironment, node: EsTreeNode | null | und
         capturedPlaces,
       },
       loc,
+      node,
     );
   }
 
@@ -313,7 +321,7 @@ const lowerExpression = (env: LoweringEnvironment, node: EsTreeNode | null | und
     const elements: Array<Place | null> = (node.elements ?? []).map((element: EsTreeNode | null) =>
       element ? lowerExpression(env, element) : null,
     );
-    return emitTemporary(env, { kind: "ArrayExpression", elements }, loc);
+    return emitTemporary(env, { kind: "ArrayExpression", elements }, loc, node);
   }
 
   if (node.type === "ObjectExpression") {
@@ -341,7 +349,7 @@ const lowerExpression = (env: LoweringEnvironment, node: EsTreeNode | null | und
         });
       }
     }
-    return emitTemporary(env, { kind: "ObjectExpression", properties }, loc);
+    return emitTemporary(env, { kind: "ObjectExpression", properties }, loc, node);
   }
 
   if (node.type === "BinaryExpression") {
@@ -351,6 +359,7 @@ const lowerExpression = (env: LoweringEnvironment, node: EsTreeNode | null | und
       env,
       { kind: "BinaryExpression", left, operator: node.operator, right },
       loc,
+      node,
     );
   }
 
@@ -361,27 +370,43 @@ const lowerExpression = (env: LoweringEnvironment, node: EsTreeNode | null | und
       env,
       { kind: "LogicalExpression", left, operator: node.operator, right },
       loc,
+      node,
     );
   }
 
   if (node.type === "UnaryExpression") {
     const argument = lowerExpression(env, node.argument);
-    return emitTemporary(env, { kind: "UnaryExpression", operator: node.operator, argument }, loc);
+    return emitTemporary(
+      env,
+      { kind: "UnaryExpression", operator: node.operator, argument },
+      loc,
+      node,
+    );
   }
 
   if (node.type === "ConditionalExpression") {
     const test = lowerExpression(env, node.test);
     const consequent = lowerExpression(env, node.consequent);
     const alternate = lowerExpression(env, node.alternate);
-    return emitTemporary(env, { kind: "ConditionalExpression", test, consequent, alternate }, loc);
+    return emitTemporary(
+      env,
+      { kind: "ConditionalExpression", test, consequent, alternate },
+      loc,
+      node,
+    );
   }
 
   if (node.type === "JSXElement" || node.type === "JSXFragment") {
-    const placeholder = emitTemporary(env, { kind: "Literal", value: "<jsx>", raw: "<jsx>" }, loc);
-    return emitTemporary(env, { kind: "JSXExpression", jsxPlaceholder: placeholder }, loc);
+    const placeholder = emitTemporary(
+      env,
+      { kind: "Literal", value: "<jsx>", raw: "<jsx>" },
+      loc,
+      node,
+    );
+    return emitTemporary(env, { kind: "JSXExpression", jsxPlaceholder: placeholder }, loc, node);
   }
 
-  return emitTemporary(env, { kind: "Unsupported", reason: node.type }, loc);
+  return emitTemporary(env, { kind: "Unsupported", reason: node.type }, loc, node);
 };
 
 // HACK: collects which Places the lowered inner function reads from
@@ -430,11 +455,10 @@ const lowerVariableDeclaration = (env: LoweringEnvironment, node: EsTreeNode): v
     if (!declarator) continue;
     const initPlace = declarator.init ? lowerExpression(env, declarator.init) : null;
 
-    // Single Identifier: `const x = init`
     if (declarator.id?.type === "Identifier") {
       const name = declarator.id.name;
       const identifier = createIdentifier(env, name, "local");
-      const lvalue = createPlace(identifier, getLocation(declarator.id));
+      const lvalue = createPlace(identifier, getLocation(declarator.id), "Read", declarator.id);
       if (initPlace) {
         emitInstruction(
           env,
@@ -447,10 +471,6 @@ const lowerVariableDeclaration = (env: LoweringEnvironment, node: EsTreeNode): v
       continue;
     }
 
-    // Array destructure: `const [value, setValue] = useState(...)` —
-    // emits one LoadLocal per element and binds them. We do NOT model
-    // destructuring as a single primitive instruction; the per-element
-    // Identifiers are what validators care about.
     if (declarator.id?.type === "ArrayPattern" && initPlace) {
       const elements = declarator.id.elements ?? [];
       for (let elementIndex = 0; elementIndex < elements.length; elementIndex++) {
@@ -458,7 +478,7 @@ const lowerVariableDeclaration = (env: LoweringEnvironment, node: EsTreeNode): v
         if (!element || element.type !== "Identifier") continue;
         const name: string = element.name;
         const identifier = createIdentifier(env, name, "local");
-        const lvalue = createPlace(identifier, getLocation(element));
+        const lvalue = createPlace(identifier, getLocation(element), "Read", element);
         emitInstruction(
           env,
           lvalue,
