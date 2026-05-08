@@ -1,0 +1,565 @@
+import type { EsTreeNode } from "../types.js";
+import type {
+  BasicBlock,
+  BlockId,
+  EffectKind,
+  HIR,
+  HIRFunction,
+  Identifier,
+  IdentifierId,
+  Instruction,
+  InstructionId,
+  InstructionValue,
+  Place,
+  ReactType,
+  SourceLocation,
+  Terminal,
+} from "./types.js";
+
+// HACK: lower ESTree → HIR. Mirrors the structure of React Compiler's
+// `BuildHIR.ts::lower` but with several deliberate simplifications:
+//
+//   - single block per function (no control flow modeled in v1)
+//   - no SSA: a mutable name→Place table tracks current bindings
+//   - no aliasing / mutation effect inference (every Place gets
+//     `effect: 'Read'` for v1; validators don't depend on this yet)
+//   - JSX folded into a single `JSXExpression` placeholder per JSX
+//     node — we don't need to model individual elements/attrs to
+//     detect setState calls in a return position
+//
+// What carries over from the compiler:
+//   - lvalue / value-place / operand-place shape so validators can
+//     `switch (instr.value.kind)` exactly like the upstream code
+//   - identifier IDs are stable per-binding, so propagation analyses
+//     (e.g. setState flowing through a const) work the same way
+//   - source locations threaded through every Place
+
+interface LoweringEnvironment {
+  // HACK: id allocators are SHARED across all nested envs of the same
+  // lowering. A child env references the same allocator object so a
+  // captured outer binding keeps its IdentifierId when seen by the
+  // inner function — this is how the compiler's `loweredFunc.func.context`
+  // ends up referencing identifiers shared with the outer function.
+  ids: { nextIdentifierId: number; nextInstructionId: number; nextSyntheticName: number };
+  bindings: Map<string, Place>;
+  parent: LoweringEnvironment | null;
+  instructions: Array<Instruction>;
+}
+
+const ZERO_LOCATION: SourceLocation = {
+  start: { line: 0, column: 0 },
+  end: { line: 0, column: 0 },
+};
+
+const getLocation = (node: EsTreeNode | null | undefined): SourceLocation => {
+  if (!node?.loc) return ZERO_LOCATION;
+  return {
+    start: { line: node.loc.start.line, column: node.loc.start.column },
+    end: { line: node.loc.end.line, column: node.loc.end.column },
+  };
+};
+
+const createRootEnvironment = (): LoweringEnvironment => ({
+  ids: { nextIdentifierId: 0, nextInstructionId: 0, nextSyntheticName: 0 },
+  bindings: new Map(),
+  parent: null,
+  instructions: [],
+});
+
+const createChildEnvironment = (parent: LoweringEnvironment): LoweringEnvironment => ({
+  ids: parent.ids,
+  bindings: new Map(),
+  parent,
+  instructions: [],
+});
+
+const allocateIdentifierId = (env: LoweringEnvironment): IdentifierId => env.ids.nextIdentifierId++;
+
+const allocateInstructionId = (env: LoweringEnvironment): InstructionId =>
+  env.ids.nextInstructionId++;
+
+const allocateSyntheticName = (env: LoweringEnvironment): string =>
+  `$tmp${env.ids.nextSyntheticName++}`;
+
+const createIdentifier = (
+  env: LoweringEnvironment,
+  name: string | null,
+  origin: Identifier["origin"],
+  type: ReactType = "Unknown",
+): Identifier => ({
+  id: allocateIdentifierId(env),
+  name,
+  type,
+  origin,
+});
+
+const createPlace = (
+  identifier: Identifier,
+  loc: SourceLocation,
+  effect: EffectKind = "Read",
+): Place => ({ identifier, effect, loc });
+
+const emitInstruction = (
+  env: LoweringEnvironment,
+  lvalue: Place | null,
+  value: InstructionValue,
+  loc: SourceLocation,
+): void => {
+  env.instructions.push({
+    id: allocateInstructionId(env),
+    lvalue,
+    value,
+    loc,
+  });
+};
+
+const emitTemporary = (
+  env: LoweringEnvironment,
+  value: InstructionValue,
+  loc: SourceLocation,
+): Place => {
+  const identifier = createIdentifier(env, allocateSyntheticName(env), "synthetic");
+  const place = createPlace(identifier, loc);
+  emitInstruction(env, place, value, loc);
+  return place;
+};
+
+const lookupBinding = (env: LoweringEnvironment, name: string): Place | null => {
+  // Walk parent chain so a closure can resolve a name to the outer
+  // function's Place (sharing IdentifierIds), the way the compiler's
+  // `findContextIdentifiers` exposes captured bindings.
+  let cursor: LoweringEnvironment | null = env;
+  while (cursor) {
+    const place = cursor.bindings.get(name);
+    if (place) return place;
+    cursor = cursor.parent;
+  }
+  return null;
+};
+
+const setBinding = (env: LoweringEnvironment, name: string, place: Place): void => {
+  env.bindings.set(name, place);
+};
+
+// HACK: mirrors the destructured-prop scaffolding in noPropCallbackInEffect.
+// For `function Foo({ value, onChange }) {}`, we walk the ObjectPattern
+// and create one Identifier per shorthand entry, tagging callbacks
+// (`/^on[A-Z]/`) so prop-callback rules don't have to re-derive that
+// every time.
+const PROP_CALLBACK_NAME_PATTERN = /^on[A-Z]/;
+
+const isPropCallbackName = (name: string): boolean => PROP_CALLBACK_NAME_PATTERN.test(name);
+
+const collectDestructuredProps = (
+  env: LoweringEnvironment,
+  pattern: EsTreeNode | undefined,
+  destructuredProps: Map<string, Place>,
+): void => {
+  if (!pattern || pattern.type !== "ObjectPattern") return;
+  for (const property of pattern.properties ?? []) {
+    if (property.type !== "Property") continue;
+    if (property.value?.type !== "Identifier") continue;
+    const propName: string = property.value.name;
+    const reactType: ReactType = isPropCallbackName(propName) ? "PropCallback" : "Unknown";
+    const identifier = createIdentifier(env, propName, "destructured-prop", reactType);
+    const place = createPlace(identifier, getLocation(property));
+    destructuredProps.set(propName, place);
+    setBinding(env, propName, place);
+  }
+};
+
+const collectFunctionParams = (
+  env: LoweringEnvironment,
+  paramNodes: Array<EsTreeNode> | undefined,
+  destructuredProps: Map<string, Place>,
+): Array<Place> => {
+  const places: Array<Place> = [];
+  for (const param of paramNodes ?? []) {
+    if (param.type === "Identifier") {
+      const identifier = createIdentifier(env, param.name, "param");
+      const place = createPlace(identifier, getLocation(param));
+      places.push(place);
+      setBinding(env, param.name, place);
+      continue;
+    }
+    if (param.type === "ObjectPattern") {
+      // Synthetic param that holds the whole props object; individual
+      // destructured names are pre-bound in the env.
+      const identifier = createIdentifier(env, "props", "param");
+      const place = createPlace(identifier, getLocation(param));
+      places.push(place);
+      collectDestructuredProps(env, param, destructuredProps);
+    }
+  }
+  return places;
+};
+
+const lowerExpression = (env: LoweringEnvironment, node: EsTreeNode | null | undefined): Place => {
+  if (!node) {
+    return emitTemporary(env, { kind: "Unsupported", reason: "missing-node" }, ZERO_LOCATION);
+  }
+  const loc = getLocation(node);
+
+  if (node.type === "Identifier") {
+    const existing = lookupBinding(env, node.name);
+    if (existing) {
+      return emitTemporary(env, { kind: "LoadLocal", place: existing }, loc);
+    }
+    const identifier = createIdentifier(env, node.name, "module");
+    const place = createPlace(identifier, loc);
+    return emitTemporary(env, { kind: "LoadGlobal", name: node.name, place }, loc);
+  }
+
+  if (node.type === "Literal") {
+    return emitTemporary(
+      env,
+      { kind: "Literal", value: node.value, raw: String(node.raw ?? "") },
+      loc,
+    );
+  }
+
+  if (node.type === "TemplateLiteral") {
+    const expressions: Array<Place> = [];
+    for (const expression of node.expressions ?? []) {
+      expressions.push(lowerExpression(env, expression));
+    }
+    return emitTemporary(
+      env,
+      {
+        kind: "Literal",
+        value: null,
+        raw: `\`...${expressions.length} interpolations...\``,
+      },
+      loc,
+    );
+  }
+
+  if (node.type === "MemberExpression") {
+    const objectPlace = lowerExpression(env, node.object);
+    if (!node.computed && node.property?.type === "Identifier") {
+      return emitTemporary(
+        env,
+        {
+          kind: "PropertyLoad",
+          object: objectPlace,
+          property: node.property.name,
+          computed: false,
+        },
+        loc,
+      );
+    }
+    if (node.computed) {
+      const propertyPlace = lowerExpression(env, node.property);
+      return emitTemporary(
+        env,
+        {
+          kind: "PropertyLoad",
+          object: objectPlace,
+          property: propertyPlace.identifier.name ?? `[computed:${propertyPlace.identifier.id}]`,
+          computed: true,
+        },
+        loc,
+      );
+    }
+    return emitTemporary(env, { kind: "Unsupported", reason: "member-expression" }, loc);
+  }
+
+  if (node.type === "CallExpression") {
+    if (node.callee?.type === "MemberExpression" && !node.callee.computed) {
+      const receiverPlace = lowerExpression(env, node.callee.object);
+      const propertyName =
+        node.callee.property?.type === "Identifier" ? node.callee.property.name : "<computed>";
+      const propertyPlace = createPlace(
+        createIdentifier(env, propertyName, "synthetic"),
+        getLocation(node.callee.property),
+      );
+      const args = (node.arguments ?? []).map((argumentNode: EsTreeNode) =>
+        lowerExpression(env, argumentNode),
+      );
+      return emitTemporary(
+        env,
+        {
+          kind: "MethodCall",
+          receiver: receiverPlace,
+          property: propertyPlace,
+          propertyName,
+          args,
+        },
+        loc,
+      );
+    }
+    const calleePlace = lowerExpression(env, node.callee);
+    const args = (node.arguments ?? []).map((argumentNode: EsTreeNode) =>
+      lowerExpression(env, argumentNode),
+    );
+    return emitTemporary(env, { kind: "CallExpression", callee: calleePlace, args }, loc);
+  }
+
+  if (node.type === "ArrowFunctionExpression" || node.type === "FunctionExpression") {
+    const lowered = lowerFunctionInEnv(node, env);
+    const capturedPlaces: Array<Place> = collectCapturedPlaces(env, lowered);
+    return emitTemporary(
+      env,
+      {
+        kind: "FunctionExpression",
+        loweredFunc: lowered,
+        capturedPlaces,
+      },
+      loc,
+    );
+  }
+
+  if (node.type === "ArrayExpression") {
+    const elements: Array<Place | null> = (node.elements ?? []).map((element: EsTreeNode | null) =>
+      element ? lowerExpression(env, element) : null,
+    );
+    return emitTemporary(env, { kind: "ArrayExpression", elements }, loc);
+  }
+
+  if (node.type === "ObjectExpression") {
+    const properties: Array<{ key: string | null; value: Place; spread: boolean }> = [];
+    for (const property of node.properties ?? []) {
+      if (property.type === "SpreadElement") {
+        properties.push({
+          key: null,
+          value: lowerExpression(env, property.argument),
+          spread: true,
+        });
+        continue;
+      }
+      if (property.type === "Property") {
+        const keyName =
+          property.key?.type === "Identifier"
+            ? property.key.name
+            : property.key?.type === "Literal"
+              ? String(property.key.value)
+              : null;
+        properties.push({
+          key: keyName,
+          value: lowerExpression(env, property.value),
+          spread: false,
+        });
+      }
+    }
+    return emitTemporary(env, { kind: "ObjectExpression", properties }, loc);
+  }
+
+  if (node.type === "BinaryExpression") {
+    const left = lowerExpression(env, node.left);
+    const right = lowerExpression(env, node.right);
+    return emitTemporary(
+      env,
+      { kind: "BinaryExpression", left, operator: node.operator, right },
+      loc,
+    );
+  }
+
+  if (node.type === "LogicalExpression") {
+    const left = lowerExpression(env, node.left);
+    const right = lowerExpression(env, node.right);
+    return emitTemporary(
+      env,
+      { kind: "LogicalExpression", left, operator: node.operator, right },
+      loc,
+    );
+  }
+
+  if (node.type === "UnaryExpression") {
+    const argument = lowerExpression(env, node.argument);
+    return emitTemporary(env, { kind: "UnaryExpression", operator: node.operator, argument }, loc);
+  }
+
+  if (node.type === "ConditionalExpression") {
+    const test = lowerExpression(env, node.test);
+    const consequent = lowerExpression(env, node.consequent);
+    const alternate = lowerExpression(env, node.alternate);
+    return emitTemporary(env, { kind: "ConditionalExpression", test, consequent, alternate }, loc);
+  }
+
+  if (node.type === "JSXElement" || node.type === "JSXFragment") {
+    const placeholder = emitTemporary(env, { kind: "Literal", value: "<jsx>", raw: "<jsx>" }, loc);
+    return emitTemporary(env, { kind: "JSXExpression", jsxPlaceholder: placeholder }, loc);
+  }
+
+  return emitTemporary(env, { kind: "Unsupported", reason: node.type }, loc);
+};
+
+// HACK: collects which Places the lowered inner function reads from
+// any enclosing scope. Because env IDs are shared (root env's
+// allocator is reused by every child), we just look at every
+// LoadLocal whose source identifier was bound OUTSIDE the inner
+// function's own params/locals — that's a capture.
+const collectCapturedPlaces = (
+  outerEnv: LoweringEnvironment,
+  innerFn: HIRFunction,
+): Array<Place> => {
+  const captured: Array<Place> = [];
+  const seenIds = new Set<number>();
+  // The inner function's own locals are anything bound during its
+  // lowering — we approximate by looking at the params + the lvalues
+  // of its instructions. Anything else in a LoadLocal must have come
+  // from outside.
+  const innerOwnIds = new Set<number>();
+  for (const param of innerFn.params) innerOwnIds.add(param.identifier.id);
+  for (const place of innerFn.destructuredProps.values()) {
+    innerOwnIds.add(place.identifier.id);
+  }
+  for (const block of innerFn.body.blocks.values()) {
+    for (const instr of block.instructions) {
+      if (instr.lvalue) innerOwnIds.add(instr.lvalue.identifier.id);
+    }
+  }
+  for (const block of innerFn.body.blocks.values()) {
+    for (const instr of block.instructions) {
+      if (instr.value.kind !== "LoadLocal") continue;
+      const place = instr.value.place;
+      if (innerOwnIds.has(place.identifier.id)) continue;
+      if (seenIds.has(place.identifier.id)) continue;
+      seenIds.add(place.identifier.id);
+      captured.push(place);
+    }
+  }
+  // Mark `outerEnv` as referenced so future maintenance can use it
+  // without lint screaming.
+  void outerEnv;
+  return captured;
+};
+
+const lowerVariableDeclaration = (env: LoweringEnvironment, node: EsTreeNode): void => {
+  for (const declarator of node.declarations ?? []) {
+    if (!declarator) continue;
+    const initPlace = declarator.init ? lowerExpression(env, declarator.init) : null;
+
+    // Single Identifier: `const x = init`
+    if (declarator.id?.type === "Identifier") {
+      const name = declarator.id.name;
+      const identifier = createIdentifier(env, name, "local");
+      const lvalue = createPlace(identifier, getLocation(declarator.id));
+      if (initPlace) {
+        emitInstruction(
+          env,
+          lvalue,
+          { kind: "StoreLocal", lvalue, value: initPlace },
+          getLocation(declarator),
+        );
+      }
+      setBinding(env, name, lvalue);
+      continue;
+    }
+
+    // Array destructure: `const [value, setValue] = useState(...)` —
+    // emits one LoadLocal per element and binds them. We do NOT model
+    // destructuring as a single primitive instruction; the per-element
+    // Identifiers are what validators care about.
+    if (declarator.id?.type === "ArrayPattern" && initPlace) {
+      const elements = declarator.id.elements ?? [];
+      for (let elementIndex = 0; elementIndex < elements.length; elementIndex++) {
+        const element = elements[elementIndex];
+        if (!element || element.type !== "Identifier") continue;
+        const name: string = element.name;
+        const identifier = createIdentifier(env, name, "local");
+        const lvalue = createPlace(identifier, getLocation(element));
+        emitInstruction(
+          env,
+          lvalue,
+          {
+            kind: "PropertyLoad",
+            object: initPlace,
+            property: String(elementIndex),
+            computed: true,
+          },
+          getLocation(element),
+        );
+        setBinding(env, name, lvalue);
+      }
+    }
+  }
+};
+
+const lowerStatement = (env: LoweringEnvironment, node: EsTreeNode | null | undefined): void => {
+  if (!node) return;
+
+  if (node.type === "VariableDeclaration") {
+    lowerVariableDeclaration(env, node);
+    return;
+  }
+
+  if (node.type === "ExpressionStatement") {
+    lowerExpression(env, node.expression);
+    return;
+  }
+
+  if (node.type === "ReturnStatement") {
+    if (node.argument) lowerExpression(env, node.argument);
+    return;
+  }
+
+  if (node.type === "BlockStatement") {
+    for (const child of node.body ?? []) lowerStatement(env, child);
+    return;
+  }
+
+  if (node.type === "IfStatement") {
+    lowerExpression(env, node.test);
+    lowerStatement(env, node.consequent);
+    if (node.alternate) lowerStatement(env, node.alternate);
+    return;
+  }
+
+  if (
+    node.type === "FunctionDeclaration" ||
+    node.type === "ArrowFunctionExpression" ||
+    node.type === "FunctionExpression"
+  ) {
+    // Treat as an expression so it gets a FunctionExpression instruction.
+    lowerExpression(env, node);
+    return;
+  }
+};
+
+const lowerFunctionInEnv = (
+  functionNode: EsTreeNode,
+  parentEnv: LoweringEnvironment | null,
+): HIRFunction => {
+  const env = parentEnv ? createChildEnvironment(parentEnv) : createRootEnvironment();
+  const destructuredProps = new Map<string, Place>();
+  const params = collectFunctionParams(env, functionNode.params, destructuredProps);
+
+  const body = functionNode.body;
+  if (body) {
+    if (body.type === "BlockStatement") {
+      for (const statement of body.body ?? []) lowerStatement(env, statement);
+    } else {
+      lowerExpression(env, body);
+    }
+  }
+
+  const entryBlockId: BlockId = "bb0";
+  const terminal: Terminal = {
+    kind: "return",
+    value: null,
+    id: allocateInstructionId(env),
+    loc: getLocation(functionNode),
+  };
+  const entryBlock: BasicBlock = {
+    id: entryBlockId,
+    instructions: env.instructions,
+    terminal,
+    preds: new Set(),
+  };
+
+  const blocks = new Map<BlockId, BasicBlock>();
+  blocks.set(entryBlockId, entryBlock);
+
+  const hir: HIR = { entry: entryBlockId, blocks };
+
+  return {
+    name: functionNode.id?.name ?? null,
+    params,
+    destructuredProps,
+    body: hir,
+  };
+};
+
+export const lowerFunction = (functionNode: EsTreeNode): HIRFunction =>
+  lowerFunctionInEnv(functionNode, null);
